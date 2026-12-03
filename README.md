@@ -1,5 +1,20 @@
-# OmniPad PS5 🎮🚀
-### Universal Controller Engine & Web Control Center for PlayStation 5 (FW 7.00 – 13.60)
+# OmniPad PS5 – Thrustmaster T598 Edition 🏎️
+### Play PS5 games that don't support racing wheels with your Thrustmaster T598, with force feedback
+
+Many PS5 games (and PS2 games in PS5SX2) only accept a controller. With this payload they accept your **Thrustmaster T598** too: the game thinks it's a controller, and you drive with the wheel and pedals.
+
+| | |
+|---|---|
+| 🎯 **Steering, pedals and buttons** | Wheel → left stick, throttle → R2, brake → L2, paddles → L1/R1, all face buttons and D-pad |
+| 🧲 **Force feedback** | Centering spring and damper on the wheel in every game |
+| 💥 **Game rumble on the wheel** | The game's controller vibration is felt in the wheel |
+| 🎵 **DualSense haptics on the wheel** | Games that only use haptics also vibrate the wheel |
+
+**Tested:** Star Wars: Galactic Racer ✅ · PS2 games via PS5SX2 (e.g. NFS Underground 2) ✅ · Sonic CrossWorlds ✅ · Fast & Furious Arcade (steering + centering force, no rumble from the game)
+
+**➡️ [Download the latest release](https://github.com/igorgump/OmniPad-PS5-T598/releases/latest)** · Setup: base in **PC mode**, rotation **1080°**. Details: [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#%EF%B8%8F-thrustmaster-t598-wheel-as-a-controller).
+
+*Built on OmniPad PS5, the universal controller engine for PlayStation 5 (FW 7.00 – 13.60). Everything below this note describes the original project.*
 
 [![Platform](https://img.shields.io/badge/Platform-ProsperoOS%20%2F%20FreeBSD-003791?style=for-the-badge)](docs/FIRMWARE_1360_GUIDE.md)
 [![Firmware](https://img.shields.io/badge/Firmware-7.00%20%E2%86%92%2013.60%20(Relapse)-00b4d8?style=for-the-badge)](docs/FIRMWARE_1360_GUIDE.md)

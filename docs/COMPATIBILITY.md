@@ -44,8 +44,10 @@ Lets the T598 drive games that have no native wheel support. The layout was take
 
 | Game | Platform | Result | Setup |
 |---|---|---|---|
-| *Star Wars: Galactic Racer* | PS5 native | ✅ Works | None |
-| *Need for Speed: Underground 2* | PS2 via PS5SX2 emulator | ✅ Works | Remap buttons in PS5SX2 (see below) |
+| *Star Wars: Galactic Racer* | PS5 native | ✅ Works, with force feedback and game rumble on the wheel | None |
+| *Need for Speed: Underground 2* | PS2 via PS5SX2 emulator | ✅ Works, with force feedback and game rumble on the wheel | Remap buttons in PS5SX2 (see below) |
+| *Sonic CrossWorlds* | PS5 native | ✅ Works, with force feedback and the game's haptics as wheel vibration | None |
+| *Fast & Furious Arcade* | PS5 native | ✅ Works, with centering force (the game sends no rumble to the controller) | None |
 
 **NFS Underground 2 in PS5SX2:** the game accelerates with Cross and brakes with Square, so remap the controls in PS5SX2's controller settings to match the wheel:
 
