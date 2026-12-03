@@ -11,7 +11,9 @@
 >
 > **My 1%:** support for the **Thrustmaster T598** wheel, so it works as a controller in games without wheel support (tested on PS5 with *Star Wars: Galactic Racer*). The base must be in **PC mode**. Details: [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#%EF%B8%8F-thrustmaster-t598-wheel-as-a-controller).
 >
-> These changes were also sent to the official project in [pull request #23](https://github.com/diegobarbosaa/OmniPad-PS5/pull/23). For everything else, use and support the [official project](https://github.com/diegobarbosaa/OmniPad-PS5).
+> **Force feedback (release v1.0.4-t598-ffb):** a centering spring and damper on the wheel in every game, plus the game's controller rumble played on the wheel (verified in PS5SX2 and *Star Wars: Galactic Racer*) and DualSense haptics turned into wheel vibration (verified in *Sonic CrossWorlds*, experimental).
+>
+> The T598 controller support was also sent to the official project in [pull request #23](https://github.com/diegobarbosaa/OmniPad-PS5/pull/23). For everything else, use and support the [official project](https://github.com/diegobarbosaa/OmniPad-PS5).
 >
 > **Download:** the ready-to-load `.elf` with T598 support is on the [Releases page](https://github.com/igorgump/OmniPad-PS5/releases).
 

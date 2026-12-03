@@ -409,11 +409,21 @@ int usb_parse_input_report(usb_controller_type_t type, const uint8_t *data, size
 
         /* Skip past the game's own stick deadzone */
         int mag = steer < 0 ? -steer : steer;
-        if (mag <= T598_STEER_CENTER_DZ) {
+        /* Hysteresis: steering turns on past CENTER_DZ and only turns off again
+         * below half of it, so a wheel resting/held near center by the force
+         * feedback spring doesn't flick the stick left and right. (Single wheel.) */
+        static int t598_steer_active = 0;
+        if (t598_steer_active) {
+            if (mag < T598_STEER_CENTER_DZ / 2) t598_steer_active = 0;
+        } else if (mag > T598_STEER_CENTER_DZ) {
+            t598_steer_active = 1;
+        }
+        if (!t598_steer_active) {
             steer = 0;
         } else {
             const int start = 32767 * T598_STEER_ANTIDEADZONE_PCT / 100;
-            mag = start + (mag - T598_STEER_CENTER_DZ) * (32767 - start) / (32767 - T598_STEER_CENTER_DZ);
+            int over = mag > T598_STEER_CENTER_DZ ? mag - T598_STEER_CENTER_DZ : 0;
+            mag = start + over * (32767 - start) / (32767 - T598_STEER_CENTER_DZ);
             steer = steer < 0 ? -mag : mag;
         }
         st->lx = (uint8_t)((steer + 32768) >> 8);
@@ -546,4 +556,214 @@ int usb_parse_input_report(usb_controller_type_t type, const uint8_t *data, size
         break;
     }
     return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Thrustmaster T598 force feedback (PC mode speaks the T248 protocol).
+ * Packet formats ported from hid-tmff2 by Kimplul (GPL-2.0-or-later):
+ * src/tmt248/hid-tmt248.c and src/tmt300rs/hid-tmt300rs.c.
+ *
+ * Setup packets are raw 64-byte interrupt OUT transfers. Every other command
+ * is HID output report 0x60 followed by a 63-byte payload (64 bytes on the wire).
+ * ------------------------------------------------------------------------- */
+
+#define T598_REPORT_ID      0x60
+#define T598_SPRING_SAT_MAX 0x6aa6 /* spring saturation ceiling used by hid-tmff2 */
+
+static void put_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xff);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static int clamp_pct(int v)
+{
+    return v < 0 ? 0 : (v > 100 ? 100 : v);
+}
+
+/* Write a report-0x60 command. `payload` is the hid-tmff2 send_buffer content. */
+static int t598_cmd(uint8_t out[64], const uint8_t *payload, size_t n)
+{
+    memset(out, 0, 64);
+    out[0] = T598_REPORT_ID;
+    memcpy(out + 1, payload, n);
+    return 64;
+}
+
+/* Condition effect upload (t300rs_upload_condition), infinite length.
+ * type 0x06 = spring, 0x07 = damper/friction/inertia (hid-tmff2 condition types). */
+#define T598_DAMPER_SAT_MAX 0x7ffc
+
+static int t598_condition_upload(uint8_t out[64], uint8_t slot, uint8_t type, int coeff_pct, int sat_pct)
+{
+    uint8_t p[38];
+    memset(p, 0, sizeof(p));
+    uint16_t sat_max = type == 0x06 ? T598_SPRING_SAT_MAX : T598_DAMPER_SAT_MAX;
+    int16_t coeff = (int16_t)(0x7fff * clamp_pct(coeff_pct) / 100);
+    uint16_t sat = (uint16_t)(sat_max * clamp_pct(sat_pct) / 100);
+    static const uint8_t condition_values[8] = { 0xfe, 0xff, 0xfe, 0xff, 0xfe, 0xff, 0xfe, 0xff };
+
+    p[0] = 0x00;
+    p[1] = (uint8_t)(slot + 1);        /* effect id + 1 */
+    p[2] = 0x64;                       /* upload condition */
+    put_le16(p + 3, (uint16_t)coeff);  /* right coefficient */
+    put_le16(p + 5, (uint16_t)coeff);  /* left coefficient */
+    put_le16(p + 7, 0);                /* right deadband */
+    put_le16(p + 9, 0);                /* left deadband */
+    put_le16(p + 11, sat);             /* right saturation (force cap) */
+    put_le16(p + 13, sat);             /* left saturation */
+    memcpy(p + 15, condition_values, sizeof(condition_values));
+    put_le16(p + 23, sat_max);
+    put_le16(p + 25, sat_max);
+    p[27] = type;
+    p[28] = 0x4f;                      /* timing start marker */
+    put_le16(p + 29, 0xffff);          /* duration: infinite */
+    put_le16(p + 33, 0);               /* delay */
+    put_le16(p + 36, 0xffff);          /* timing end marker */
+    return t598_cmd(out, p, sizeof(p));
+}
+
+static int t598_play(uint8_t out[64], uint8_t slot, int on)
+{
+    uint8_t c[6] = { 0x00, (uint8_t)(slot + 1), 0x89, (uint8_t)(on ? 0x41 : 0x00), 0x00, 0x00 };
+    return t598_cmd(out, c, on ? 6 : 4);
+}
+
+#define T598_WAVE_SINE 0x03 /* FF_SINE (0x5a) - 0x57 */
+
+/* Periodic effect upload (t300rs_upload_periodic), infinite length */
+static int t598_periodic_upload(uint8_t out[64], uint8_t slot, uint16_t magnitude, uint16_t period_ms)
+{
+    uint8_t p[32];
+    memset(p, 0, sizeof(p));
+    p[1] = (uint8_t)(slot + 1);
+    p[2] = 0x6b;
+    put_le16(p + 3, magnitude);
+    put_le16(p + 5, 0);            /* offset */
+    put_le16(p + 7, 0);            /* phase */
+    put_le16(p + 9, period_ms);
+    put_le16(p + 11, 0x8000);      /* marker */
+    /* [13..20] envelope: none */
+    p[21] = T598_WAVE_SINE;
+    p[22] = 0x4f;
+    put_le16(p + 23, 0xffff);      /* duration: infinite */
+    put_le16(p + 27, 0);           /* delay */
+    put_le16(p + 30, 0xffff);
+    return t598_cmd(out, p, sizeof(p));
+}
+
+int t598_ffb_rumble_update(uint8_t out[64], uint16_t magnitude, uint16_t period_ms)
+{
+    /* t300rs_update_periodic, slot 2 */
+    uint8_t p[26];
+    memset(p, 0, sizeof(p));
+    if (magnitude > 0x7fff) magnitude = 0x7fff;
+    p[1] = 0x03;                   /* slot 2 + 1 */
+    p[2] = 0x6e;
+    p[3] = 0x0f;
+    put_le16(p + 4, magnitude);
+    put_le16(p + 6, 0);            /* offset */
+    put_le16(p + 8, 0);            /* phase */
+    put_le16(p + 10, period_ms);
+    /* [12..19] envelope: none */
+    p[20] = T598_WAVE_SINE;
+    p[21] = 0x45;
+    put_le16(p + 22, 0xffff);      /* duration: infinite */
+    put_le16(p + 24, 0);
+    return t598_cmd(out, p, sizeof(p));
+}
+
+void t598_rumble_map(uint8_t large, uint8_t small, uint16_t *magnitude, uint16_t *period_ms)
+{
+    /* Large motor = deep rumble (slow wave), small motor = fine buzz (fast wave). */
+    int big = (int)large * 0x7fff / 255 * clamp_pct(T598_FFB_RUMBLE_PCT) / 100;
+    int fine = small ? 0x7fff * clamp_pct(T598_FFB_RUMBLE_PCT) / 100 * 2 / 3 : 0;
+    if (big >= fine) {
+        *magnitude = (uint16_t)big;
+        *period_ms = 60;
+    } else {
+        *magnitude = (uint16_t)fine;
+        *period_ms = 25;
+    }
+}
+
+int t598_ffb_start_packet(int step, uint8_t out[64])
+{
+    /* T248 setup sequence (raw, no report ID) */
+    static const uint8_t setup[7][5] = {
+        { 0x42, 0x01 },
+        { 0x0a, 0x04, 0x90, 0x03 },
+        { 0x0a, 0x04, 0x00, 0x0c },
+        { 0x0a, 0x04, 0x12, 0x10 },
+        { 0x0a, 0x04, 0x00, 0x06 },
+        { 0x0a, 0x04, 0x00, 0x0e },
+        { 0x0a, 0x04, 0x00, 0x0e, 0x01 },
+    };
+    if (step < 0) return 0;
+#if T598_FFB_SKIP_SETUP
+    /* T598 only accepts FFB when the T248 setup packets are skipped (confirmed on PS5) */
+    step += 7;
+#endif
+    if (step < 7) {
+        memset(out, 0, 64);
+        memcpy(out, setup[step], sizeof(setup[step]));
+        return 64;
+    }
+    switch (step) {
+    case 7: { static const uint8_t c[] = { 0x01, 0x04 }; return t598_cmd(out, c, sizeof(c)); } /* open */
+    case 8: { static const uint8_t c[] = { 0x01, 0x05 }; return t598_cmd(out, c, sizeof(c)); } /* open */
+    case 9: { /* overall gain */
+        uint8_t c[2] = { 0x02, (uint8_t)(0xff * clamp_pct(T598_FFB_GAIN_PCT) / 100) };
+        return t598_cmd(out, c, sizeof(c));
+    }
+    case 10: { /* rotation range (t300rs_set_range): keep the wheel at a known angle */
+        if (T598_FFB_RANGE_DEG <= 0) return -1;
+        int deg = T598_FFB_RANGE_DEG < 40 ? 40 : (T598_FFB_RANGE_DEG > 1080 ? 1080 : T598_FFB_RANGE_DEG);
+        uint16_t v = (uint16_t)(deg * 0x3c);
+        uint8_t c[4] = { 0x08, 0x11, (uint8_t)(v & 0xff), (uint8_t)(v >> 8) };
+        return t598_cmd(out, c, sizeof(c));
+    }
+    case 11: /* centering spring, slot 0 */
+        if (T598_FFB_SPRING_PCT <= 0) return -1;
+        return t598_condition_upload(out, 0, 0x06, T598_FFB_SPRING_PCT, T598_FFB_MAX_PCT);
+    case 12:
+        if (T598_FFB_SPRING_PCT <= 0) return -1;
+        return t598_play(out, 0, 1);
+    case 13: /* damper, slot 1: resists fast movement so the wheel doesn't swing past center */
+        if (T598_FFB_DAMPER_PCT <= 0) return -1;
+        return t598_condition_upload(out, 1, 0x07, T598_FFB_DAMPER_PCT, 100);
+    case 14:
+        if (T598_FFB_DAMPER_PCT <= 0) return -1;
+        return t598_play(out, 1, 1);
+    case 17: /* rumble: periodic sine in slot 2, starts silent, driven by t598_ffb_rumble_update */
+        if (T598_FFB_RUMBLE_PCT <= 0) return -1;
+        return t598_periodic_upload(out, 2, 0, 50);
+    case 18:
+        if (T598_FFB_RUMBLE_PCT <= 0) return -1;
+        return t598_play(out, 2, 1);
+    case 15: { /* built-in autocenter: enable (t300rs_set_autocenter) */
+        if (T598_FFB_AUTOCENTER_PCT <= 0) return -1;
+        static const uint8_t c[] = { 0x08, 0x04, 0x01, 0x00 };
+        return t598_cmd(out, c, sizeof(c));
+    }
+    case 16: { /* built-in autocenter: strength */
+        if (T598_FFB_AUTOCENTER_PCT <= 0) return -1;
+        uint16_t v = (uint16_t)(0xffff * clamp_pct(T598_FFB_AUTOCENTER_PCT) / 100);
+        uint8_t c[4] = { 0x08, 0x03, (uint8_t)(v & 0xff), (uint8_t)(v >> 8) };
+        return t598_cmd(out, c, sizeof(c));
+    }
+    default: return 0;
+    }
+}
+
+int t598_ffb_stop_packet(int step, uint8_t out[64])
+{
+    switch (step) {
+    case 0: return t598_play(out, 0, 0);                                                                   /* stop spring */
+    case 1: return t598_play(out, 1, 0);                                                                   /* stop damper */
+    case 2: return t598_play(out, 2, 0);                                                                   /* stop rumble */
+    case 3: { static const uint8_t c[] = { 0x01, 0x05 }; return t598_cmd(out, c, sizeof(c)); }             /* close */
+    case 4: { static const uint8_t c[] = { 0x01, 0x00 }; return t598_cmd(out, c, sizeof(c)); }             /* close */
+    default: return 0;
+    }
 }

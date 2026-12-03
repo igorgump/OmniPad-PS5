@@ -352,6 +352,33 @@ static void test_thrustmaster_t598(void)
     usb_parse_input_report(CTRL_THRUSTMASTER_T598, r, sizeof(r), &st);
     assert(st.lx <= 128 - (128 * T598_STEER_ANTIDEADZONE_PCT / 100));
 
+    /* Center hysteresis: jitter just inside the center zone must not steer */
+    {
+        int dz = T598_STEER_CENTER_DZ;
+        int v;
+        t598_report(r, rest);
+        usb_parse_input_report(CTRL_THRUSTMASTER_T598, r, sizeof(r), &st);
+        assert(st.lx == 128);
+        for (int i = 0; i < 6; i++) {
+            v = 32768 + ((i & 1) ? -(dz - 10) : (dz - 10)); /* wobble left/right inside the zone */
+            r[1] = (uint8_t)(v & 0xff); r[2] = (uint8_t)(v >> 8);
+            usb_parse_input_report(CTRL_THRUSTMASTER_T598, r, sizeof(r), &st);
+            assert(st.lx == 128);
+        }
+        v = 32768 + dz + 20; /* past the zone: steers */
+        r[1] = (uint8_t)(v & 0xff); r[2] = (uint8_t)(v >> 8);
+        usb_parse_input_report(CTRL_THRUSTMASTER_T598, r, sizeof(r), &st);
+        assert(st.lx > 128);
+        v = 32768 + dz * 3 / 4; /* coming back, still above half: keeps steering */
+        r[1] = (uint8_t)(v & 0xff); r[2] = (uint8_t)(v >> 8);
+        usb_parse_input_report(CTRL_THRUSTMASTER_T598, r, sizeof(r), &st);
+        assert(st.lx > 128);
+        v = 32768 + dz / 4; /* back near center: off */
+        r[1] = (uint8_t)(v & 0xff); r[2] = (uint8_t)(v >> 8);
+        usb_parse_input_report(CTRL_THRUSTMASTER_T598, r, sizeof(r), &st);
+        assert(st.lx == 128);
+    }
+
     t598_report(r, paddle);
     usb_parse_input_report(CTRL_THRUSTMASTER_T598, r, sizeof(r), &st);
     assert(st.buttons == PAD_BTN_L1);
@@ -367,6 +394,107 @@ static void test_thrustmaster_t598(void)
     r[0] = 0x02;
     assert(usb_parse_input_report(CTRL_THRUSTMASTER_T598, r, sizeof(r), &st) == 0);
     printf("OK!\n");
+}
+
+static void test_t598_ffb_packets(void)
+{
+    printf("Testing T598 force feedback packets...\n");
+    uint8_t p[64];
+    int n, count = 0;
+
+    /* With SKIP_SETUP the sequence starts at the open command (step 7) */
+    const int o = T598_FFB_SKIP_SETUP ? -7 : 0;
+
+#if !T598_FFB_SKIP_SETUP
+    /* setup packets are raw, no report ID */
+    n = t598_ffb_start_packet(0, p);
+    assert(n == 64 && p[0] == 0x42 && p[1] == 0x01 && p[2] == 0x00);
+    n = t598_ffb_start_packet(6, p);
+    assert(n == 64 && p[0] == 0x0a && p[1] == 0x04 && p[2] == 0x00 && p[3] == 0x0e && p[4] == 0x01);
+#endif
+
+    /* open */
+    n = t598_ffb_start_packet(7 + o, p);
+    assert(n == 64 && p[0] == 0x60 && p[1] == 0x01 && p[2] == 0x04);
+    n = t598_ffb_start_packet(8 + o, p);
+    assert(p[0] == 0x60 && p[1] == 0x01 && p[2] == 0x05);
+
+    /* gain */
+    n = t598_ffb_start_packet(9 + o, p);
+    assert(p[0] == 0x60 && p[1] == 0x02 && p[2] == (uint8_t)(0xff * T598_FFB_GAIN_PCT / 100));
+
+    /* spring upload: report ID shifts hid-tmff2 offsets by one */
+    n = t598_ffb_start_packet(11 + o, p);
+    assert(n == 64 && p[0] == 0x60 && p[1] == 0x00 && p[2] == 0x01 && p[3] == 0x64);
+    uint16_t coeff = (uint16_t)(p[4] | (p[5] << 8));
+    uint16_t sat = (uint16_t)(p[12] | (p[13] << 8));
+    assert(coeff == 0x7fff * T598_FFB_SPRING_PCT / 100);
+    assert(sat == 0x6aa6 * T598_FFB_MAX_PCT / 100);
+    assert(p[16] == 0xfe && p[23] == 0xff);
+    assert(p[28] == 0x06 && p[29] == 0x4f && p[30] == 0xff && p[31] == 0xff);
+    assert(p[37] == 0xff && p[38] == 0xff && p[39] == 0x00);
+
+    /* play spring */
+    n = t598_ffb_start_packet(12 + o, p);
+    assert(p[0] == 0x60 && p[1] == 0x00 && p[2] == 0x01 && p[3] == 0x89 && p[4] == 0x41);
+
+    /* damper in slot 1 */
+    n = t598_ffb_start_packet(13 + o, p);
+    if (T598_FFB_DAMPER_PCT > 0) {
+        assert(n == 64 && p[2] == 0x02 && p[3] == 0x64 && p[28] == 0x07);
+        n = t598_ffb_start_packet(14 + o, p);
+        assert(p[2] == 0x02 && p[3] == 0x89 && p[4] == 0x41);
+    } else {
+        assert(n == -1);
+    }
+
+    /* range: skipped unless forced */
+    n = t598_ffb_start_packet(10 + o, p);
+    if (T598_FFB_RANGE_DEG > 0) assert(n == 64 && p[1] == 0x08 && p[2] == 0x11);
+    else assert(n == -1);
+
+    for (int s = 0; ; s++) {
+        int r = t598_ffb_start_packet(s, p);
+        if (r == 0) break;
+        if (r > 0) count++;
+    }
+    assert(count >= (T598_FFB_SKIP_SETUP ? 5 : 12)); /* open x2, gain, spring upload+play at least */
+
+    /* stop + close */
+    n = t598_ffb_stop_packet(0, p);
+    assert(n == 64 && p[0] == 0x60 && p[2] == 0x01 && p[3] == 0x89 && p[4] == 0x00);
+    n = t598_ffb_stop_packet(1, p);
+    assert(p[2] == 0x02 && p[3] == 0x89 && p[4] == 0x00);
+    n = t598_ffb_stop_packet(2, p);
+    assert(p[2] == 0x03 && p[3] == 0x89 && p[4] == 0x00);
+    n = t598_ffb_stop_packet(4, p);
+    assert(p[0] == 0x60 && p[1] == 0x01 && p[2] == 0x00);
+    assert(t598_ffb_stop_packet(5, p) == 0);
+
+    /* rumble: periodic upload in slot 2 (payload offsets +1 for the report ID) */
+    if (T598_FFB_RUMBLE_PCT > 0) {
+        n = t598_ffb_start_packet(17 + o, p);
+        assert(n == 64 && p[0] == 0x60 && p[2] == 0x03 && p[3] == 0x6b);
+        assert(p[10] == 50 && p[11] == 0 && p[12] == 0x00 && p[13] == 0x80); /* period 50, marker 0x8000 */
+        assert(p[22] == 0x03 && p[23] == 0x4f && p[31] == 0xff && p[32] == 0xff);
+        n = t598_ffb_start_packet(18 + o, p);
+        assert(p[2] == 0x03 && p[3] == 0x89 && p[4] == 0x41);
+    }
+    n = t598_ffb_rumble_update(p, 0x1234, 60);
+    assert(n == 64 && p[0] == 0x60 && p[2] == 0x03 && p[3] == 0x6e && p[4] == 0x0f);
+    assert(p[5] == 0x34 && p[6] == 0x12 && p[11] == 60 && p[21] == 0x03 && p[22] == 0x45);
+    assert(p[23] == 0xff && p[24] == 0xff);
+
+    uint16_t mag, per;
+    t598_rumble_map(0, 0, &mag, &per);
+    assert(mag == 0);
+    t598_rumble_map(255, 0, &mag, &per);
+    assert(mag == 0x7fff * T598_FFB_RUMBLE_PCT / 100 && per == 60);
+    t598_rumble_map(0, 1, &mag, &per);
+    assert(mag > 0 && per == 25);
+    t598_rumble_map(128, 1, &mag, &per);
+    assert(mag > 0);
+    printf("  [OK] T598 force feedback packets\n");
 }
 
 int main(void)
@@ -388,6 +516,7 @@ int main(void)
     test_ds3_usb_parsing();
     test_shadowmount_storage_isolation();
     test_thrustmaster_t598();
+    test_t598_ffb_packets();
 
     printf("\nAll parser tests passed successfully!\n");
     return 0;
