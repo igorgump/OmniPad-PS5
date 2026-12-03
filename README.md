@@ -12,7 +12,7 @@ Many PS5 games (and PS2 games in PS5SX2) only accept a controller. With this pay
 
 **Tested:** Star Wars: Galactic Racer ✅ · PS2 games via PS5SX2 (e.g. NFS Underground 2) ✅ · Sonic CrossWorlds ✅ · Fast & Furious Arcade (steering + centering force, no rumble from the game)
 
-**➡️ [Download the latest release](https://github.com/igorgump/OmniPad-PS5-T598/releases/latest)** · Setup: base in **PC mode**, rotation **1080°**. Details: [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#%EF%B8%8F-thrustmaster-t598-wheel-as-a-controller).
+**➡️ [Download the latest release](https://github.com/igorgump/OmniPad-PS5-T598/releases/latest)** · Setup: base in **PC mode**. Rotation can be set on the wheel; most arcade games feel better at **270° or 360°**. Details: [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#%EF%B8%8F-thrustmaster-t598-wheel-as-a-controller).
 
 *Built on OmniPad PS5, the universal controller engine for PlayStation 5 (FW 7.00 – 13.60). Everything below this note describes the original project.*
 
