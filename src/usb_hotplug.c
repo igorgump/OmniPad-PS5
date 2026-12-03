@@ -1,5 +1,6 @@
 #include "usb_hotplug.h"
 #include "usb_controllers.h"
+#include "vib_bridge.h"
 #include "ps5_vpad.h"
 #include "log.h"
 #include "util.h"
@@ -318,6 +319,116 @@ static void ack_gip_packet(usb_slot_device_t *dev, const uint8_t *report, int co
     }
 }
 
+#if T598_FFB_ENABLE
+/* Log the T598's interfaces/endpoints and return the interface that owns OUT 0x01 */
+static int t598_log_usb_layout(usb_slot_device_t *dev)
+{
+    struct usb_gen_descriptor desc;
+    uint8_t raw[512];
+    int hid_iface = 0, cur_iface = 0;
+    memset(&desc, 0, sizeof(desc));
+    memset(raw, 0, sizeof(raw));
+    desc.ugd_data = raw;
+    desc.ugd_maxlen = sizeof(raw);
+    if (ioctl(dev->fd, USB_GET_FULL_DESC, &desc) != 0) {
+        log_line("usb_hotplug: T598 layout: USB_GET_FULL_DESC failed (%s)", strerror(errno));
+        return 0;
+    }
+    int len = desc.ugd_actlen;
+    if (len <= 0 || len > (int)sizeof(raw)) len = (int)sizeof(raw);
+    log_line("usb_hotplug: T598 layout: %d descriptor bytes", len);
+    for (int off = 0; off + 2 <= len; ) {
+        int n = raw[off];
+        if (n < 2 || off + n > len) break;
+        uint8_t type = raw[off + 1];
+        if (type == 0x04 && n >= 9) {
+            cur_iface = raw[off + 2];
+            log_line("usb_hotplug: T598 layout: interface %d alt %d class %02x/%02x/%02x, %d endpoints",
+                     raw[off + 2], raw[off + 3], raw[off + 5], raw[off + 6], raw[off + 7], raw[off + 4]);
+        } else if (type == 0x05 && n >= 7) {
+            log_line("usb_hotplug: T598 layout:   endpoint 0x%02x attr %02x maxpacket %d interval %d",
+                     raw[off + 2], raw[off + 3], raw[off + 4] | (raw[off + 5] << 8), raw[off + 6]);
+            if (raw[off + 2] == 0x01) hid_iface = cur_iface;
+        } else if (type == 0x21 && n >= 9) {
+            log_line("usb_hotplug: T598 layout:   HID descriptor, report descriptor %d bytes",
+                     raw[off + 7] | (raw[off + 8] << 8));
+        }
+        off += n;
+    }
+    return hid_iface;
+}
+
+/* Send one T598 command: interrupt OUT first; if the wheel doesn't take it,
+ * switch to a HID SET_REPORT control request for this and later packets. */
+static int t598_send(usb_slot_device_t *dev, const uint8_t *pkt, int len, int iface, int *use_ctrl, int step)
+{
+    if (!*use_ctrl && dev->use_fs && dev->has_out) {
+        struct usb_fs_endpoint *ep = &dev->endpoints[dev->out_index];
+        memcpy(dev->tx_buf, pkt, (size_t)len);
+        dev->fs_len[dev->out_index] = (uint32_t)len;
+        ep->timeout = 200;
+        ep->status = 0xff;
+        struct usb_fs_start start;
+        memset(&start, 0, sizeof(start));
+        start.ep_index = dev->out_index;
+        int started = ioctl(dev->fd, USB_FS_START, &start) == 0;
+        int done = 0, status = -1;
+        long deadline = now_ms() + 400;
+        while (started && now_ms() < deadline) {
+            struct usb_fs_complete c;
+            memset(&c, 0, sizeof(c));
+            c.ep_index = dev->out_index;
+            if (ioctl(dev->fd, USB_FS_COMPLETE, &c) == 0) {
+                if (c.ep_index != dev->out_index) continue;
+                done = 1;
+                status = (int)ep->status;
+                break;
+            }
+            if (errno != EBUSY) { status = -errno; break; }
+            usleep(2000);
+        }
+        if (done && (status == USB_ERR_NORMAL_COMPLETION || status == USB_ERR_SHORT_XFER)) {
+            log_line("usb_hotplug: T598 FFB pkt %d [%02x %02x %02x %02x] interrupt OK", step, pkt[0], pkt[1], pkt[2], pkt[3]);
+            return 0;
+        }
+        if (!done && started) {
+            struct usb_fs_stop stop;
+            memset(&stop, 0, sizeof(stop));
+            stop.ep_index = dev->out_index;
+            ioctl(dev->fd, USB_FS_STOP, &stop);
+            for (int i = 0; i < 20; i++) {
+                struct usb_fs_complete c;
+                memset(&c, 0, sizeof(c));
+                if (ioctl(dev->fd, USB_FS_COMPLETE, &c) == 0) break;
+                usleep(2000);
+            }
+        }
+        log_line("usb_hotplug: T598 FFB pkt %d interrupt failed (started=%d done=%d status=%d errno=%d) - switching to control requests",
+                 step, started, done, status, errno);
+        *use_ctrl = 1;
+    }
+
+    /* HID SET_REPORT (output). Raw T248 setup packets have no report ID, so send them as report 0. */
+    struct usb_ctl_request req;
+    uint8_t buf[64];
+    memcpy(buf, pkt, (size_t)len);
+    memset(&req, 0, sizeof(req));
+    req.ucr_request.bmRequestType = 0x21;
+    req.ucr_request.bRequest = 0x09;
+    USETW(req.ucr_request.wValue, 0x0200 | (pkt[0] == 0x60 ? 0x60 : 0x00));
+    USETW(req.ucr_request.wIndex, iface);
+    USETW(req.ucr_request.wLength, len);
+    req.ucr_data = buf;
+    if (ioctl(dev->fd, USB_DO_REQUEST, &req) == 0) {
+        log_line("usb_hotplug: T598 FFB pkt %d [%02x %02x %02x %02x] control OK", step, pkt[0], pkt[1], pkt[2], pkt[3]);
+        return 0;
+    }
+    log_line("usb_hotplug: T598 FFB pkt %d [%02x %02x %02x %02x] control failed (%s)",
+             step, pkt[0], pkt[1], pkt[2], pkt[3], strerror(errno));
+    return -1;
+}
+#endif
+
 #endif /* __PROSPERO__ */
 
 static void *usb_reader_worker(void *arg)
@@ -351,6 +462,35 @@ static void *usb_reader_worker(void *arg)
         usb_fs_send_packet(dev, led_on, sizeof(led_on), 80);
         log_line("usb_hotplug: GIP power/s_init/led sent on slot %d", dev->slot);
     }
+#if T598_FFB_ENABLE
+    int t598_ffb_on = 0, t598_iface = 0, t598_use_ctrl = 0;
+    int t598_rumble_on = 0;
+    long t598_rumble_t = 0, t598_rumble_log_t = 0;
+    uint16_t t598_rumble_mag = 0, t598_rumble_period = 50;
+    if (dev->type == CTRL_THRUSTMASTER_T598 && dev->fd >= 0) {
+        uint8_t pkt[64];
+        int sent = 0, failed = 0;
+        t598_iface = t598_log_usb_layout(dev);
+        log_line("usb_hotplug: T598 FFB start (use_fs=%d has_out=%d iface=%d skip_setup=%d autocenter=%d%%)",
+                 dev->use_fs, dev->has_out, t598_iface, T598_FFB_SKIP_SETUP, T598_FFB_AUTOCENTER_PCT);
+        for (int step = 0; ; step++) {
+            int len = t598_ffb_start_packet(step, pkt);
+            if (len == 0) break;
+            if (len < 0) continue; /* step turned off in this build */
+            if (t598_send(dev, pkt, len, t598_iface, &t598_use_ctrl, step) == 0) sent++;
+            else failed++;
+            usleep(10000);
+        }
+        t598_ffb_on = sent > 0;
+        if (t598_ffb_on && T598_FFB_RUMBLE_PCT > 0) {
+            t598_rumble_on = 1;
+            vib_bridge_start();
+        }
+        log_line("usb_hotplug: T598 centering spring: %d sent, %d failed, via %s (spring %d%%, max %d%%, gain %d%%)",
+                 sent, failed, t598_use_ctrl ? "control" : "interrupt",
+                 T598_FFB_SPRING_PCT, T598_FFB_MAX_PCT, T598_FFB_GAIN_PCT);
+    }
+#endif
 #endif
 
     while (!dev->stop_thread) {
@@ -363,6 +503,31 @@ static void *usb_reader_worker(void *arg)
             uint8_t x360_led[] = { 0x01, 0x03, 0x06 };
             usb_fs_send_packet(dev, x360_led, sizeof(x360_led), 40);
         }
+#if T598_FFB_ENABLE
+        /* Game rumble -> wheel vibration, at most every 20 ms and only on change */
+        if (t598_rumble_on && cur_time - t598_rumble_t >= 20) {
+            t598_rumble_t = cur_time;
+            uint8_t large = 0, small = 0;
+            int hooked = vib_bridge_get(&large, &small);
+            uint16_t mag = 0, period = 60;
+            if (hooked) t598_rumble_map(large, small, &mag, &period);
+            int diff = (int)mag - (int)t598_rumble_mag;
+            if (diff < 0) diff = -diff;
+            if (period != t598_rumble_period || diff > 0x180 || (mag == 0 && t598_rumble_mag != 0)) {
+                uint8_t pkt[64];
+                int len = t598_ffb_rumble_update(pkt, mag, period);
+                if (t598_send(dev, pkt, len, t598_iface, &t598_use_ctrl, 200) == 0) {
+                    t598_rumble_mag = mag;
+                    t598_rumble_period = period;
+                }
+                if (cur_time - t598_rumble_log_t > 1000) {
+                    t598_rumble_log_t = cur_time;
+                    log_line("usb_hotplug: T598 rumble large=%u small=%u -> magnitude %u period %u ms",
+                             large, small, mag, period);
+                }
+            }
+        }
+#endif
 #endif
 
         int n = 0;
@@ -442,6 +607,23 @@ static void *usb_reader_worker(void *arg)
 
 
 #ifdef __PROSPERO__
+#if T598_FFB_ENABLE
+    /* Release the motor before letting go of the wheel */
+    if (t598_rumble_on) {
+        vib_bridge_stop();
+        t598_rumble_on = 0;
+    }
+    if (t598_ffb_on && dev->fd >= 0) {
+        uint8_t pkt[64];
+        for (int step = 0; ; step++) {
+            int len = t598_ffb_stop_packet(step, pkt);
+            if (len <= 0) break;
+            if (t598_send(dev, pkt, len, t598_iface, &t598_use_ctrl, 100 + step) < 0) break;
+            usleep(10000);
+        }
+        log_line("usb_hotplug: T598 force feedback released on slot %d", dev->slot);
+    }
+#endif
     if (dev->use_fs && dev->fd >= 0) {
         struct usb_fs_uninit uninit;
         memset(&uninit, 0, sizeof(uninit));
