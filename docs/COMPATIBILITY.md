@@ -44,8 +44,10 @@ Lets the T598 drive games that have no native wheel support. The layout was take
 
 | Game | Platform | Result | Setup |
 |---|---|---|---|
-| *Star Wars: Galactic Racer* | PS5 native | ✅ Works | None |
-| *Need for Speed: Underground 2* | PS2 via PS5SX2 emulator | ✅ Works | Remap buttons in PS5SX2 (see below) |
+| *Star Wars: Galactic Racer* | PS5 native | ✅ Works, with force feedback and game rumble on the wheel | None |
+| *Need for Speed: Underground 2* | PS2 via PS5SX2 emulator | ✅ Works, with force feedback and game rumble on the wheel | Remap buttons in PS5SX2 (see below) |
+| *Sonic CrossWorlds* | PS5 native | ✅ Works, with force feedback and the game's haptics as wheel vibration | None |
+| *Fast & Furious Arcade* | PS5 native | ✅ Works, with centering force (the game sends no rumble to the controller) | None |
 
 **NFS Underground 2 in PS5SX2:** the game accelerates with Cross and brakes with Square, so remap the controls in PS5SX2's controller settings to match the wheel:
 
@@ -68,7 +70,7 @@ Lets the T598 drive games that have no native wheel support. The layout was take
 | Clutch, +, −, S | Not mapped |
 
 - **Use PC mode.** In PS mode the console drives the wheel natively with a different protocol.
-- **Set the wheel's rotation to 1080°.** The steering settings below were tuned at 1080°; smaller angles make steering much more sensitive.
+- **Rotation: set it on the wheel to suit the game.** Most arcade games feel better at **270° or 360°**: a small turn of the wheel gives a full stick movement, like the quick steering these games expect. Higher angles (up to 1080°) give slower, finer steering. The steering settings below were first tuned at 1080°.
 - **Steering deadzone compensation:** games ignore small stick movements near center, so as soon as the wheel leaves center the stick jumps to 20% (`T598_STEER_ANTIDEADZONE_PCT`; 40% felt best without force feedback, but with the motor holding the wheel it made the car weave). A center zone of about 4° (`T598_STEER_CENTER_DZ`, 240/65536) with hysteresis (steering switches off again below half of it) keeps small wobbles at center from flicking the stick. Optional `T598_STEER_GAIN_PCT` makes steering more sensitive. All are compile-time settings in `src/usb_controllers.h`.
 - **Force feedback (generic):** OmniPad drives the T598's motor itself with a centering spring, a damper (stops the wheel swinging past center) and the wheel's built-in autocenter. It is the same in every game; the game itself still believes it is talking to a gamepad. Commands are the T248 protocol ported from [hid-tmff2](https://github.com/Kimplul/hid-tmff2) (Kimplul, GPL-2.0-or-later), with two T598 specifics found on hardware: the T248 setup packets must be skipped (`T598_FFB_SKIP_SETUP`), and sends fall back to HID SET_REPORT control requests if the interrupt OUT endpoint doesn't accept them. Strengths: `T598_FFB_SPRING_PCT`, `T598_FFB_MAX_PCT` (force cap), `T598_FFB_GAIN_PCT`, `T598_FFB_DAMPER_PCT`, `T598_FFB_AUTOCENTER_PCT`; `T598_FFB_ENABLE=0` builds without force feedback. If OmniPad is killed abruptly the spring may stay on until the wheel is power-cycled.
 - **Game rumble on the wheel:** while a T598 is connected, OmniPad hooks `scePadSetVibration` inside the running app (`eboot.bin`) and plays the game's controller vibration as a vibration effect on the wheel: the large motor gives a deep rumble, the small motor a fine buzz (`T598_FFB_RUMBLE_PCT`, default 25%). The hook (`src/vib_hook.c`) moves the function's first instructions into a small stub that records the motor values and jumps back, so the game keeps running normally; OmniPad reads the values from outside. ✅ Verified in PS5SX2 (PS2 games, e.g. NFS Underground 2), with no changes to the emulator. ✅ Also verified in Star Wars Galactic Racer (PS5). OmniPad looks for a newly started game every 300 ms so the hook is in place from game start; with a slower scan, Galactic Racer sent no rumble. Games that only use DualSense haptics (e.g. Sonic CrossWorlds) play them as audio on a controller sound port; OmniPad also watches `sceAudioOut2PortSetAttributes` and turns the loudness of that port's samples into wheel vibration (experimental). Games that send neither (e.g. Fast & Furious Arcade with the virtual controller) only get the centering force.
